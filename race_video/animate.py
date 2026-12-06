@@ -45,6 +45,58 @@ def load_icon(route_cfg, size=54):
     return None  # None なら animate.py 側で描画プレースホルダーを使う
 
 
+def icon_schedule(route, route_cfg, base_icon):
+    """乗り換えでアイコンを変える: 駅に "icon_path" があれば、その駅に着いた時点から先はそのアイコン。
+    [(切り替える所要時間(分), アイコン画像 or None), ...] を時間順で返す(先頭は出発時のアイコン)"""
+    sched = [(0.0, base_icon)]
+    cfg_sts = route_cfg.get("stations", [])
+    recs = route["stations"]
+    for i, sc in enumerate(cfg_sts):
+        if i == 0 or not sc.get("icon_path"):
+            continue
+        rec = recs[i] if len(recs) == len(cfg_sts) else next((r for r in recs if r["name"] == sc["name"]), None)
+        if rec is None or rec.get("t_min") is None:
+            continue
+        img = load_icon({"icon_path": sc["icon_path"]})
+        if img is None:
+            print(f"[warn] {route_cfg.get('name', '')} {sc['name']}: アイコン {sc['icon_path']} が見つかりません")
+            continue
+        sched.append((float(rec["t_min"]), img))
+    sched.sort(key=lambda x: x[0])
+    return sched
+
+
+def _fade(img, a):
+    if img is None or a >= 0.999:
+        return img
+    out = img.copy()
+    out.putalpha(out.getchannel("A").point(lambda v: int(v * a)))
+    return out
+
+
+def draw_scheduled_icon(canvas_rgba, cx, cy, color, sched, real_min, ratio, fade_sec=0.35):
+    """アイコンの切り替えは、乗換駅に着いた瞬間から fade_sec 秒(動画の時間)かけてクロスフェード"""
+    idx = 0
+    for j, (tm, _img) in enumerate(sched):
+        if real_min >= tm:
+            idx = j
+    cur = sched[idx][1]
+    if idx == 0:
+        draw_train_icon(canvas_rgba, cx, cy, color, icon_img=cur)
+        return
+    prev = sched[idx - 1][1]
+    a = (real_min - sched[idx][0]) * ratio / fade_sec
+    if a >= 1 or (prev is None and cur is None):
+        draw_train_icon(canvas_rgba, cx, cy, color, icon_img=cur)
+        return
+    if prev is None or cur is None:
+        # 図形のアイコンとのあいだは半分で切り替え
+        draw_train_icon(canvas_rgba, cx, cy, color, icon_img=cur if a >= 0.5 else prev)
+        return
+    draw_train_icon(canvas_rgba, cx, cy, color, icon_img=_fade(prev, 1 - a))
+    draw_train_icon(canvas_rgba, cx, cy, color, icon_img=_fade(cur, a))
+
+
 def draw_train_icon(canvas_rgba, cx, cy, color, icon_img=None, size=54):
     if icon_img is not None:
         w, h = icon_img.size
@@ -268,6 +320,8 @@ def render(config, paths, base_map_rgba, proj, out_dir="output", frames_dir="fra
     show_captions = bool(config.get("show_captions", False))
 
     icons = {r["key"]: load_icon(r_cfg) for r, r_cfg in zip(route_list, config["routes"])}
+    # 乗換駅に "icon_path" があれば、そこから先はそのアイコンに切り替える
+    icon_scheds = {r["key"]: icon_schedule(r, r_cfg, icons[r["key"]]) for r, r_cfg in zip(route_list, config["routes"])}
 
     total_video_sec = timeline[-1]["t_end"] + outro_hold
     fps = 10 if fast_preview else fps
@@ -316,7 +370,7 @@ def render(config, paths, base_map_rgba, proj, out_dir="output", frames_dir="fra
         for r in reversed(route_list):
             lon, lat = motions[r["key"]].lonlat_at(real_mins[r["key"]])
             x, y = project(proj, lon, lat)
-            draw_train_icon(canvas, x, y, color_by_key[r["key"]], icon_img=icons[r["key"]])
+            draw_scheduled_icon(canvas, x, y, color_by_key[r["key"]], icon_scheds[r["key"]], real_mins[r["key"]], ratio)
 
         for r in route_list:
             for st in r["stations"]:

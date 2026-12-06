@@ -307,7 +307,20 @@ function debounce(fn, ms) {
 const iconLabels = new WeakMap();  // 一覧に出す名前(configには書き込まない)
 function iconTargets(cfg) {
   if (!cfg || typeof cfg !== "object") return null;
-  if (Array.isArray(cfg.routes)) return cfg.routes;
+  if (Array.isArray(cfg.routes)) {
+    // 駅レース: ルートのアイコンに加え、乗換・直通の駅(またはアイコン指定のある駅)から先のアイコンも選べる
+    const out = [];
+    cfg.routes.forEach(r => {
+      out.push(r);
+      if (cfg.video_type && cfg.video_type !== "race") return;
+      (Array.isArray(r.stations) ? r.stations : []).forEach((st, si) => {
+        if (si === 0 || !(st.transfer || st.direct_through || st.icon_path)) return;
+        iconLabels.set(st, `${r.short_name || r.name || "ルート"}: ${st.name}から先(乗換後)`);
+        out.push(st);
+      });
+    });
+    return out;
+  }
   if (Array.isArray(cfg.lines)) {
     const out = [];
     cfg.lines.forEach(l => (Array.isArray(l.runs) ? l.runs : []).forEach(r => {
@@ -359,7 +372,8 @@ function renderIconPicker() {
     setThumb(thumb, current);
 
     const select = document.createElement("select");
-    select.appendChild(new Option("デフォルトのアイコンを使用", ""));
+    const isStation = !!(r.line && !Array.isArray(r.stations));
+    select.appendChild(new Option(isStation ? "切り替えない(そのまま)" : "デフォルトのアイコンを使用", ""));
     knownIcons.forEach(fn => select.appendChild(new Option(fn, "assets/" + fn)));
     const currentFile = current.replace(/^assets\//, "");
     if (current && !knownIcons.includes(currentFile)) {

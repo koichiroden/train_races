@@ -487,10 +487,95 @@ function renderOutput(container, filenameFn, getText, onImport) {
 // 「PNGを選ぶ」はファイル名を拾ってプレビューを出すだけ(画像そのものはJSONに入らないので、
 // 同じファイルをリポジトリの assets/ に置いておく)。
 const _iconPreviews = {};
+// ---- 車両アイコンを一覧(サムネイル)から選ぶ ----
+// 動画生成サーバー(web/app.py)から開いたときだけ使える(assets/ の画像一覧と画像そのものをサーバーから読む)。
+// アーティファクトとして開いたときは一覧が取れないので、ボタンは出ない。
+const IconPicker = (() => {
+  let icons = [];
+  const listeners = [];
+  function injectStyle() {
+    if (document.getElementById("icon-picker-style")) return;
+    const st = document.createElement("style");
+    st.id = "icon-picker-style";
+    st.textContent = `
+.ip-overlay{position:fixed;inset:0;background:rgba(10,14,22,.55);z-index:1000;display:flex;align-items:center;justify-content:center;padding:16px}
+.ip-dialog{background:var(--surface,#fff);color:var(--ink,#1b1f27);border-radius:12px;width:min(760px,100%);max-height:min(84vh,900px);display:flex;flex-direction:column;box-shadow:0 20px 60px rgba(0,0,0,.35);overflow:hidden}
+.ip-head{display:flex;gap:8px;align-items:center;padding:12px 14px;border-bottom:1px solid var(--line,#ddd);flex-wrap:wrap}
+.ip-head strong{font-size:15px;margin-right:auto}
+.ip-head input[type=search]{flex:1 1 180px;min-width:140px;padding:6px 8px;font-size:13px}
+.ip-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(118px,1fr));gap:8px;padding:12px 14px;overflow:auto}
+.ip-tile{display:flex;flex-direction:column;align-items:center;gap:6px;padding:8px 6px;border:2px solid var(--line,#ddd);border-radius:9px;background:#2a2f3a;color:#e8ecf3;cursor:pointer;font-size:11px;line-height:1.3;word-break:break-all;text-align:center;min-height:96px}
+.ip-tile img{height:44px;max-width:100%;object-fit:contain}
+.ip-tile.none{background:var(--surface-2,#f2f2f2);color:var(--ink,#222);justify-content:center;font-size:12px;font-weight:700}
+.ip-tile.cur{border-color:#ffcc33;box-shadow:0 0 0 2px rgba(255,204,51,.4)}
+.ip-tile:hover,.ip-tile:focus-visible{border-color:#5aa0ff;outline:none}
+.ip-foot{padding:8px 14px;border-top:1px solid var(--line,#ddd);font-size:12px;color:var(--muted,#666)}`;
+    document.head.appendChild(st);
+  }
+  function setIcons(list) { icons = (list || []).slice(); listeners.forEach(f => { try { f(); } catch (e) {} }); }
+  function available() { return icons.length > 0; }
+  function onReady(f) { listeners.push(f); }
+  function thumbSrc(path) { return available() && path ? "/" + path.split("/").map(encodeURIComponent).join("/") : ""; }
+  function open(current, onPick, opts) {
+    opts = opts || {};
+    injectStyle();
+    const ov = document.createElement("div"); ov.className = "ip-overlay";
+    const dlg = document.createElement("div"); dlg.className = "ip-dialog"; dlg.setAttribute("role", "dialog"); dlg.setAttribute("aria-modal", "true");
+    const head = document.createElement("div"); head.className = "ip-head";
+    const ttl = document.createElement("strong"); ttl.textContent = opts.title || "車両アイコンを選ぶ";
+    const q = document.createElement("input"); q.type = "search"; q.placeholder = "ファイル名で絞り込み(例: JR, 小田急)";
+    const up = document.createElement("input"); up.type = "file"; up.accept = "image/png,image/webp,image/gif,image/jpeg"; up.style.display = "none";
+    const upBtn = document.createElement("button"); upBtn.type = "button"; upBtn.className = "ghost small"; upBtn.textContent = "新しい画像を追加";
+    const close = document.createElement("button"); close.type = "button"; close.className = "ghost small"; close.textContent = "閉じる";
+    head.append(ttl, q, upBtn, close, up);
+    const grid = document.createElement("div"); grid.className = "ip-grid";
+    const foot = document.createElement("div"); foot.className = "ip-foot";
+    foot.textContent = `assets/ の画像 ${icons.length} 件。右向きの透過PNGがおすすめです。`;
+    dlg.append(head, grid, foot); ov.appendChild(dlg);
+    const done = v => { ov.remove(); document.removeEventListener("keydown", onKey); if (v !== undefined) onPick(v); };
+    const onKey = e => { if (e.key === "Escape") done(); };
+    document.addEventListener("keydown", onKey);
+    ov.addEventListener("click", e => { if (e.target === ov) done(); });
+    close.addEventListener("click", () => done());
+    const tile = (path, label) => {
+      const b = document.createElement("button"); b.type = "button";
+      b.className = "ip-tile" + (path ? "" : " none") + ((current || "") === path ? " cur" : "");
+      if (path) { const im = document.createElement("img"); im.loading = "lazy"; im.alt = ""; im.src = thumbSrc(path); b.appendChild(im); }
+      const cap = document.createElement("span"); cap.textContent = label; b.appendChild(cap);
+      b.addEventListener("click", () => done(path));
+      return b;
+    };
+    const draw = () => {
+      const k = q.value.trim().toLowerCase();
+      grid.innerHTML = "";
+      if (!k) grid.appendChild(tile("", opts.noneLabel || "標準のアイコン"));
+      icons.filter(p => !k || p.toLowerCase().includes(k)).forEach(p => grid.appendChild(tile(p, p.replace(/^assets\//, "").replace(/\.png$/i, ""))));
+    };
+    q.addEventListener("input", draw);
+    upBtn.addEventListener("click", () => up.click());
+    up.addEventListener("change", async () => {
+      const f = up.files && up.files[0]; if (!f) return;
+      const fd = new FormData(); fd.append("icon", f);
+      foot.textContent = "アップロード中…";
+      try {
+        const r = await fetch("/upload_icon", { method: "POST", body: fd }); const j = await r.json();
+        if (!j.icon_path) throw new Error(j.error || "失敗しました");
+        if (!icons.includes(j.icon_path)) icons.push(j.icon_path);
+        listeners.forEach(fn => { try { fn(); } catch (e) {} });
+        done(j.icon_path);
+      } catch (e) { foot.textContent = "アップロードできませんでした: " + e.message; }
+    });
+    draw();
+    document.body.appendChild(ov);
+    q.focus();
+  }
+  return { setIcons, available, onReady, open, thumbSrc };
+})();
+
 function iconField(obj, id, onChange) {
   const txt = el("input", { type: "text", id, value: obj.icon_path || "", placeholder: "assets/xxx.png(空欄=標準アイコン)", class: "mono", autocomplete: "off", list: "server-icons" });
   const thumb = el("img", { alt: "", style: "height:28px;max-width:80px;object-fit:contain;display:none;border-radius:4px;background:var(--surface)" });
-  const showThumb = () => { const src = _iconPreviews[obj.icon_path]; if (src) { thumb.src = src; thumb.style.display = ""; } else { thumb.removeAttribute("src"); thumb.style.display = "none"; } };
+  const showThumb = () => { const src = _iconPreviews[obj.icon_path] || IconPicker.thumbSrc(obj.icon_path); if (src) { thumb.src = src; thumb.style.display = ""; } else { thumb.removeAttribute("src"); thumb.style.display = "none"; } };
   const norm = (v) => { v = v.trim(); if (v && !v.includes("/")) v = "assets/" + v; return v; };
   txt.addEventListener("change", () => { obj.icon_path = norm(txt.value); txt.value = obj.icon_path; showThumb(); onChange(); });
   const file = el("input", { type: "file", accept: "image/png", id: id + "-file", style: "display:none" });
@@ -501,12 +586,16 @@ function iconField(obj, id, onChange) {
     onChange();
   });
   const pick = el("button", { type: "button", class: "ghost small", onclick: () => file.click() }, ["PNGを選ぶ"]);
+  // サーバーから開いたとき: assets/ の画像をサムネイル一覧から選ぶ
+  const browse = el("button", { type: "button", class: "small", onclick: () => IconPicker.open(obj.icon_path, v => { obj.icon_path = v; txt.value = v; showThumb(); onChange(); }) }, ["一覧から選ぶ"]);
+  const sync = () => { browse.style.display = IconPicker.available() ? "" : "none"; pick.style.display = IconPicker.available() ? "none" : ""; showThumb(); };
+  IconPicker.onReady(sync); sync();
   const clear = el("button", { type: "button", class: "ghost small", onclick: () => { obj.icon_path = ""; txt.value = ""; showThumb(); onChange(); } }, ["標準に戻す"]);
   showThumb();
   return el("div", { class: "field", style: "flex:1 1 100%" }, [
     el("label", { for: id }, ["車両アイコン(assets/ のPNG・右向き推奨)"]),
     txt,
-    el("div", { class: "btn-row" }, [pick, clear, thumb, file]),
+    el("div", { class: "btn-row" }, [browse, pick, clear, thumb, file]),
   ]);
 }
 
@@ -527,6 +616,7 @@ function renderServerPanel(container, info, getText) {
   let dl = document.getElementById("server-icons");
   if (!dl) { dl = el("datalist", { id: "server-icons" }); document.body.appendChild(dl); }
   dl.innerHTML = ""; (info.icons || []).forEach(p => dl.appendChild(el("option", { value: p })));
+  IconPicker.setIcons(info.icons || []);
   const fast = el("input", { type: "checkbox", id: container.id + "-fast" });
   const status = el("div", { class: "status" });
   const post = async (url) => {
