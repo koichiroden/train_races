@@ -25,6 +25,7 @@ config の1ルートは以下の形:
 """
 import json
 import math
+import re
 
 from .station_db import haversine_km, get_station_lonlat
 
@@ -435,6 +436,59 @@ def build_route(route_cfg, line_geoms, station_db):
     return result, warnings
 
 
+def norm_clock(raw):
+    """'730' '0730' '7:30' '7.30' '7時30分' '０７：３０' '7:30:15' → 0時からの分(float)。読めなければ None"""
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    s = str(raw).strip().translate(str.maketrans("０１２３４５６７８９：．", "0123456789:."))
+    s = re.sub(r"[.時分]", ":", s).replace("秒", "").rstrip(":")
+    if re.fullmatch(r"\d{3,4}", s):
+        h, m, sec = int(s[:-2]), int(s[-2:]), 0
+    elif re.fullmatch(r"\d{5,6}", s):
+        h, m, sec = int(s[:-4]), int(s[-4:-2]), int(s[-2:])
+    else:
+        p = s.split(":")
+        if not (2 <= len(p) <= 3) or not all(re.fullmatch(r"\d{1,2}", x) for x in p):
+            return None
+        h, m, sec = int(p[0]), int(p[1]), int(p[2]) if len(p) > 2 else 0
+    if h > 29 or m > 59 or sec > 59:
+        return None
+    return h * 60 + m + sec / 60.0
+
+
+def apply_clock_times(route_cfg):
+    """駅に "time"(発車・通過・到着の時刻)が書いてあれば、出発駅の時刻からの分を t_min にする。
+    t_min が書いてある駅はそちらを優先。日付またぎ(23:58→00:03)も考慮する。"""
+    sts = route_cfg.get("stations", [])
+    if not any(st.get("time") not in (None, "") for st in sts):
+        return []
+    warnings = []
+    raw = []
+    for st in sts:
+        v = norm_clock(st.get("time"))
+        if st.get("time") not in (None, "") and v is None:
+            warnings.append(f"[{route_cfg.get('name', '')}] {st['name']} の時刻「{st['time']}」が読めません")
+        raw.append(v)
+    add, prev, mono = 0.0, None, []
+    for v in raw:
+        if v is None:
+            mono.append(None)
+            continue
+        if prev is not None and v + add < prev - 12 * 60:
+            add += 24 * 60
+        mono.append(v + add)
+        prev = v + add
+    if mono[0] is None:
+        warnings.append(f"[{route_cfg.get('name', '')}] 時刻で入力するときは出発駅 {sts[0]['name']} の時刻が必要です")
+        return warnings
+    for st, v in zip(sts, mono):
+        if st.get("t_min") in (None, "") and v is not None:
+            st["t_min"] = round(v - mono[0], 3)
+    return warnings
+
+
 def build_all_routes(config, geojson_path="data/routes.geojson",
                       station_db=None):
     from .station_db import load_station_db
@@ -445,6 +499,7 @@ def build_all_routes(config, geojson_path="data/routes.geojson",
     paths = {}
     all_warnings = []
     for route_cfg in config["routes"]:
+        all_warnings.extend(apply_clock_times(route_cfg))   # 駅の "time"(時刻)→ t_min
         route, warnings = build_route(route_cfg, line_geoms, station_db)
         paths[route_cfg["key"]] = route
         all_warnings.extend(warnings)
